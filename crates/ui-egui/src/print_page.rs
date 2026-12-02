@@ -256,7 +256,10 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
                         || (ready && app.dialog.is_none() && !app.file_dialog_open() && return_prints(ui.ctx())))
                 {
                     let params = app.ui.print.params();
-                    let _ = app.run("ui.print", params);
+                    if app.run("ui.print", params).is_err() {
+                        app.ui.backstage = false;
+                        app.canvas.want_focus = true;
+                    }
                 }
                 if native {
                     if let Some(discover) = &app.services.printers {

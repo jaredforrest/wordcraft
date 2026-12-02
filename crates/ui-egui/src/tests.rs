@@ -3719,6 +3719,30 @@ fn ui_print_needs_the_hosts_print_hook() {
     assert!(a.status_msg.as_ref().is_some_and(|(m, _)| m.contains("blocked by the browser")), "the status bar says why");
 }
 
+#[test]
+fn print_button_failure_reveals_the_status_bar() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut app = typed();
+    app.services.print = Some(Box::new(|_| Err("Fixture print handoff failed".into())));
+    app.run("file.print", json!({})).unwrap();
+    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    harness.run_steps(4);
+    harness.get_by_role_and_label(egui::accesskit::Role::Button, "Print").click();
+    harness.run_steps(3);
+
+    assert!(!harness.state().ui.backstage, "the failed handoff reveals the status bar");
+    assert!(harness.query_by_label_contains("Fixture print handoff failed").is_some());
+    assert!(harness.state().session.dirty, "a failed print does not save the draft");
+}
+
 /// Make WordCraft the default… (#295) goes through the host's hook and reports the outcome in
 /// the status bar; without a hook (web, macOS) it's an error and nothing runs.
 #[test]
