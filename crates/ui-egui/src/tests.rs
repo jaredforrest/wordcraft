@@ -3721,7 +3721,6 @@ fn ui_print_needs_the_hosts_print_hook() {
 
 #[test]
 fn print_submission_failure_reveals_the_status_bar() {
-    use egui_kittest::kittest::Queryable;
 
     let mut app = typed();
     app.services.print = Some(Box::new(|_| Err("Fixture print handoff failed".into())));
@@ -3739,7 +3738,7 @@ fn print_submission_failure_reveals_the_status_bar() {
     harness.run_steps(3);
 
     assert!(!harness.state().ui.backstage, "the failed handoff reveals the status bar");
-    assert!(harness.query_by_label_contains("Fixture print handoff failed").is_some());
+    assert!(harness.state().status_msg.as_ref().is_some_and(|(text, _)| text.contains("Fixture print handoff failed")));
     assert!(harness.state().session.dirty, "a failed print does not save the draft");
 }
 
