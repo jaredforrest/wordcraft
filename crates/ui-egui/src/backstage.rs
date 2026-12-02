@@ -335,7 +335,9 @@ fn export_page(app: &mut WordApp, ui: &mut Ui) {
         ui.label(tl!("Send the document straight to the system print dialog, or save a copy in another format below."));
         ui.add_space(12.0);
         if ui.add(egui::Button::new(egui::RichText::new(tl!("Print")).font(medium(13.5))).min_size(vec2(320.0, 34.0))).clicked() {
-            let _ = app.run("ui.print", json!({}));
+            if app.run("ui.print", json!({})).is_err() {
+                app.ui.backstage = false;
+            }
         }
         ui.add_space(12.0);
         ui.separator();
