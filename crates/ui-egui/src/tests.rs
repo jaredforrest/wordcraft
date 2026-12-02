@@ -3720,7 +3720,7 @@ fn ui_print_needs_the_hosts_print_hook() {
 }
 
 #[test]
-fn print_button_failure_reveals_the_status_bar() {
+fn print_submission_failure_reveals_the_status_bar() {
     use egui_kittest::kittest::Queryable;
 
     let mut app = typed();
@@ -3735,7 +3735,7 @@ fn print_button_failure_reveals_the_status_bar() {
         app,
     );
     harness.run_steps(4);
-    harness.get_by_role_and_label(egui::accesskit::Role::Button, "Print").click();
+    harness.key_press(egui::Key::Enter);
     harness.run_steps(3);
 
     assert!(!harness.state().ui.backstage, "the failed handoff reveals the status bar");
