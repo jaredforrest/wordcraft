@@ -101,7 +101,77 @@ pub(crate) struct PendingDialog {
     rx: Receiver<FileDialogAnswer>,
     req: FileDialogRequest,
     after: AfterPick,
-    export_origin: Option<(u64, u64)>,
+    owner: DialogOwner,
+}
+
+/// The document and operation context that requested a file chooser.
+/// A late host answer must never act on whichever document is current later.
+pub(crate) struct DialogOwner {
+    document: u64,
+    revision: u64,
+    dirty: bool,
+    password: Option<wordcraft_engine::Password>,
+    path: Option<std::path::PathBuf>,
+    picture: Option<PictureOwner>,
+    recipients: Option<Value>,
+}
+
+#[derive(PartialEq)]
+struct PictureOwner {
+    selection: wordcraft_engine::Selection,
+    additional: Vec<wordcraft_doc::Pos>,
+    column: Option<wordcraft_engine::ColumnBlock>,
+    column_mode: bool,
+    pending: Option<wordcraft_doc::props::CharProps>,
+    target: Option<String>,
+}
+impl PictureOwner {
+    fn capture(app: &WordApp) -> Self {
+        Self {
+            selection: app.session.sel.clone(),
+            additional: app.session.also_selected.clone(),
+            column: app.session.column.clone(),
+            column_mode: app.session.column_mode,
+            pending: app.session.pending.clone(),
+            target: app.change_picture_target.clone(),
+        }
+    }
+}
+
+impl DialogOwner {
+    fn recipients(app: &WordApp) -> Value {
+        let m = &app.session.merge;
+        json!([m.kind, m.headers, m.rows, m.preview, m.record, m.highlight])
+    }
+
+    pub(crate) fn capture(app: &WordApp, after: &AfterPick) -> Self {
+        Self {
+            document: app.session.document_id(),
+            revision: app.session.rev(),
+            dirty: app.session.dirty,
+            password: app.session.password.clone(),
+            path: app.session.path.clone(),
+            picture: matches!(after, AfterPick::Picture).then(|| PictureOwner::capture(app)),
+            recipients: matches!(after, AfterPick::Recipients).then(|| Self::recipients(app)),
+        }
+    }
+
+    fn matches(&self, app: &WordApp, after: &AfterPick) -> bool {
+        self.document == app.session.document_id()
+            && self.revision == app.session.rev()
+            && self.dirty == app.session.dirty
+            && self.password == app.session.password
+            && self.path == app.session.path
+            && self.picture.as_ref().is_none_or(|state| state == &PictureOwner::capture(app))
+            && self.recipients.as_ref().is_none_or(|state| state == &Self::recipients(app))
+            && match after {
+                AfterPick::SaveAs { after: AfterSave::Continue { document, .. }, document: saved } => {
+                    *document == self.document && *saved == self.document
+                }
+                AfterPick::SaveAs { document, .. } | AfterPick::OpenDocument { document } => *document == self.document,
+                _ => true,
+            }
+    }
 }
 
 /// How asking for a file went.
@@ -138,11 +208,10 @@ impl WordApp {
             self.status(tl!("A file dialog is already open."));
             return Asked::Busy;
         }
+        let owner = DialogOwner::capture(self, &after);
         if let Some(show) = &self.services.file_dialog {
             let rx = show(req.clone());
-            let export_origin = matches!(after, AfterPick::Export { .. } | AfterPick::PrintPdf { .. })
-                .then(|| (self.session.document_id(), self.session.rev()));
-            self.file_dialog = Some(PendingDialog { rx, req, after, export_origin });
+            self.file_dialog = Some(PendingDialog { rx, req, after, owner });
             // A host that answered at once (or failed to show anything) is handled right away.
             return self.poll_file_dialog().map_or(Asked::Pending, Asked::Done);
         }
@@ -152,7 +221,7 @@ impl WordApp {
             }
             FileDialogRequest::Save { name, .. } => self.services.pick_save.as_ref().and_then(|f| f(name)),
         };
-        Asked::Done(self.finish_pick(after, picked))
+        Asked::Done(self.finish_owned_pick(Some(owner), after, picked))
     }
 
     /// Pick up the answer of an open file dialog, if it has arrived (every frame, from `logic`),
@@ -165,12 +234,11 @@ impl WordApp {
             Some(Err(TryRecvError::Disconnected)) => Ok(Vec::new()),
         };
         let d = self.file_dialog.take()?;
-        if d.export_origin.is_some_and(|origin| origin != (self.session.document_id(), self.session.rev())) {
+        if !d.owner.matches(self, &d.after) {
             if matches!(answer, Ok(ref paths) if paths.is_empty()) {
                 return Some(Ok(json!({"cancelled": true})));
             }
-            let error = tl!("The document changed while choosing an export destination. Reopen the export.").to_string();
-            return Some(Err(self.fail_export(error)));
+            return Some(Err(self.stale_pick(&d.after)));
         }
         match answer {
             Ok(picked) => Some(self.finish_picks(d.after, picked)),
@@ -190,7 +258,7 @@ impl WordApp {
         }
         let d = self.file_dialog.take()?;
         let export = if let AfterPick::Export { ext } = &d.after { Some(ext.clone()) } else { None };
-        let _ = self.finish_pick(d.after, None);
+        let _ = self.finish_owned_pick(Some(d.owner), d.after, None);
         export
     }
 
@@ -206,6 +274,29 @@ impl WordApp {
     #[cfg(target_arch = "wasm32")]
     fn dialog_unavailable(&mut self, _req: FileDialogRequest, after: AfterPick) -> Option<Result<Value, String>> {
         Some(self.finish_pick(after, None))
+    }
+
+    fn stale_pick(&mut self, after: &AfterPick) -> String {
+        let error = tl!("The document changed while choosing a file. Reopen the operation.").to_string();
+        match after {
+            AfterPick::Export { .. } | AfterPick::PrintPdf { .. } => self.fail_export(error),
+            AfterPick::SaveAs { .. } => {
+                self.fail_save_as(&error);
+                error
+            }
+            _ => {
+                self.status(error.clone());
+                self.ui.backstage = false;
+                error
+            }
+        }
+    }
+
+    pub(crate) fn finish_owned_pick(&mut self, owner: Option<DialogOwner>, after: AfterPick, picked: Option<String>) -> Result<Value, String> {
+        if owner.is_some_and(|owner| !owner.matches(self, &after)) {
+            return if picked.is_some() { Err(self.stale_pick(&after)) } else { Ok(json!({"cancelled": true})) };
+        }
+        self.finish_pick(after, picked)
     }
 
     /// Do what the dialog was for with the picked paths (none: the user cancelled). Only Add Font

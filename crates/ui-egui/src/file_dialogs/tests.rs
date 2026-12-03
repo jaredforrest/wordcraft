@@ -266,7 +266,7 @@ fn giving_up_a_file_dialog_cancels_the_host_request() {
         rx,
         req: FileDialogRequest::Save { name: "Document1.docx".into(), dir: None },
         after: AfterPick::Export { ext: "pdf".into() },
-        export_origin: None,
+        owner: DialogOwner::capture(&a, &AfterPick::Export { ext: "pdf".into() }),
     });
     a.give_up_file_dialog();
     assert!(cancelled.get(), "the host is told to stop waiting");
@@ -880,5 +880,111 @@ fn late_export_picker_does_not_write_an_edited_document() {
     assert!(!path.exists());
     assert!(app.session.dirty);
     assert!(body_text(&app).contains("Edit after opening the picker"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn late_save_as_refuses_edits_and_password_changes() {
+    for password_only in [false, true] {
+        let dir = scratch(if password_only { "changed-password" } else { "changed-save" });
+        let path = dir.join("copy.docx");
+        std::fs::write(&path, b"existing copy").unwrap();
+        let (mut app, shown) = async_app();
+        typed(&mut app);
+        app.save_as_dialog();
+        if password_only {
+            app.execute("file.encrypt", json!({"password": "fixture password"})).unwrap();
+        } else {
+            app.run("text.insert", json!({"text": "changed while choosing"})).unwrap();
+        }
+        answer(&shown, path.to_str());
+        assert!(app.poll_file_dialog().unwrap().unwrap_err().contains("document changed"));
+        assert_eq!(std::fs::read(path).unwrap(), b"existing copy");
+        assert!(app.session.dirty);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn late_open_picker_does_not_replace_an_edited_draft() {
+    let dir = scratch("changed-open");
+    let path = dir.join("other.txt");
+    std::fs::write(&path, "Other document").unwrap();
+    let (mut app, shown) = async_app();
+    app.open_dialog();
+    typed(&mut app);
+    answer(&shown, path.to_str());
+    assert!(app.poll_file_dialog().unwrap().unwrap_err().contains("document changed"));
+    assert!(body_text(&app).contains(UNSAVED));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn late_recipient_picker_keeps_the_new_recipient_list() {
+    let dir = scratch("changed-recipients");
+    let path = dir.join("other.csv");
+    std::fs::write(&path, "Name\nOld\n").unwrap();
+    let (mut app, shown) = async_app();
+    app.run("ui.openRecipientList", json!({})).unwrap();
+    app.session.merge.headers = vec!["New".into()];
+    app.session.merge.rows = vec![vec!["Retained".into()]];
+    answer(&shown, path.to_str());
+    assert!(app.poll_file_dialog().unwrap().unwrap_err().contains("document changed"));
+    assert_eq!(app.session.merge.rows, vec![vec!["Retained".to_owned()]]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn built_in_save_picker_refuses_an_edited_document() {
+    let dir = scratch("changed-browser-save");
+    let path = dir.join("copy.docx");
+    let (mut app, _) = async_app();
+    typed(&mut app);
+    app.browse_builtin("save");
+    app.run("text.insert", json!({"text": "edited while browsing"})).unwrap();
+    app.close_file_browser(Some(path.clone()));
+    assert!(!path.exists());
+    assert!(app.status_msg.as_ref().is_some_and(|(text, _)| text.contains("document changed")));
+    assert!(app.session.dirty);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn late_picture_picker_and_cancellation_keep_new_selection_intent() {
+    let dir = scratch("changed-picture");
+    let path = dir.join("picture.png");
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 30, 60, 255])).save(&path).unwrap();
+    let (mut app, shown) = async_app();
+    typed(&mut app);
+    app.pick_picture();
+    app.session.sel.focus.off = 0;
+    answer(&shown, path.to_str());
+    assert!(app.poll_file_dialog().unwrap().unwrap_err().contains("document changed"));
+    assert!(body_text(&app).contains(UNSAVED));
+
+    app.change_picture_target = Some("original target".into());
+    app.pick_picture();
+    app.change_picture_target = Some("replacement target".into());
+    answer(&shown, None);
+    assert_eq!(app.poll_file_dialog().unwrap().unwrap(), json!({"cancelled": true}));
+    assert_eq!(app.change_picture_target.as_deref(), Some("replacement target"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn save_continuation_must_match_the_picker_document() {
+    let dir = scratch("stale-continuation");
+    let path = dir.join("copy.docx");
+    let (mut app, shown) = async_app();
+    typed(&mut app);
+    let old = app.session.document_id();
+    app.execute("file.new", json!({})).unwrap();
+    typed(&mut app);
+    app.save_as(AfterSave::Continue { then: "file.close".into(), params: json!({}), document: old });
+    answer(&shown, path.to_str());
+    assert!(app.poll_file_dialog().unwrap().unwrap_err().contains("document changed"));
+    assert!(!path.exists());
+    assert!(app.session.dirty);
     std::fs::remove_dir_all(dir).unwrap();
 }

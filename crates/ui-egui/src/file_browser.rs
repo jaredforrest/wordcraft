@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{Align2, Rect, Sense, Ui, pos2, vec2};
 
-use crate::file_dialogs::{AfterPick, FileDialogRequest, open_filters};
+use crate::file_dialogs::{AfterPick, DialogOwner, FileDialogRequest, open_filters};
 use crate::print_page::{EXPORT_FORMATS, export_file_ext, export_name, is_document_ext};
 use crate::theme::{Tokens, regular};
 use crate::{WordApp, icons};
@@ -129,6 +129,7 @@ enum Note {
 pub(crate) struct FileBrowser {
     req: FileDialogRequest,
     pub(crate) after: AfterPick,
+    owner: Option<DialogOwner>,
     /// Opened because the system dialog couldn't be shown: say why, and how to get it.
     unavailable: bool,
     dir: PathBuf,
@@ -175,6 +176,7 @@ impl FileBrowser {
         let mut b = FileBrowser {
             req,
             after,
+            owner: None,
             unavailable,
             dir: start.clone(),
             location: String::new(),
@@ -304,7 +306,10 @@ impl WordApp {
             .or_else(home)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("/"));
-        self.file_browser.open = Some(Box::new(FileBrowser::new(req, after, start, unavailable)));
+        let owner = DialogOwner::capture(self, &after);
+        let mut browser = FileBrowser::new(req, after, start, unavailable);
+        browser.owner = Some(owner);
+        self.file_browser.open = Some(Box::new(browser));
     }
 
     /// `ui.fileBrowser`: the built-in browser for `purpose` (document, picture, recipients, save,
@@ -337,7 +342,7 @@ impl WordApp {
         let Some(b) = self.file_browser.open.take() else { return };
         self.file_browser.last_dir = Some(b.dir.clone());
         let picked = picked.map(|p| p.to_string_lossy().into_owned());
-        if let Err(e) = self.finish_pick(b.after, picked) {
+        if let Err(e) = self.finish_owned_pick(b.owner, b.after, picked) {
             log::warn!("file browser: {e}");
         }
         // A modal dialog (the one that asked for the file, or one the pick opened) keeps the keyboard.

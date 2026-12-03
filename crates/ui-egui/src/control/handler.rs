@@ -33,6 +33,8 @@ pub fn inspect(app: &mut WordApp, ctx: &egui::Context) -> Value {
         "focused": app.canvas.focused,
         "title": app.title_stem(),
         "dirty": app.session.dirty,
+        "fileDialogOpen": app.file_dialog_open(),
+        "status": app.status_msg.as_ref().map(|(message, _)| message),
         "document": app.session.document_id(),
         "documents": app.session.documents(),
         "perf": {"frameMs": app.frame_ms, "renderMs": app.canvas.render_ms, "layoutMs": app.session.layout().ms},
