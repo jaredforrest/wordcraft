@@ -579,12 +579,15 @@ impl WordApp {
 
     /// File › Export: ask where to save a copy in this format, then write it.
     pub(crate) fn export_dialog(&mut self, ext: &str) {
+        if self.file_dialog_open() {
+            return;
+        }
         if !ext.eq_ignore_ascii_case("docx") {
             self.dialog = Some(crate::dialogs::Dialog::ExportFormatLoss {
                 format: ext.to_owned(),
                 document: self.session.document_id(),
                 revision: self.session.rev(),
-                protected: self.session.password.is_some(),
+                loses_password: self.export_loses_password(ext),
             });
             return;
         }
@@ -592,13 +595,17 @@ impl WordApp {
     }
 
     pub(crate) fn confirm_export_format(&mut self, dialog: &crate::dialogs::Dialog) {
-        if let crate::dialogs::Dialog::ExportFormatLoss { format, document, revision, protected } = dialog
+        if let crate::dialogs::Dialog::ExportFormatLoss { format, document, revision, loses_password } = dialog
             && *document == self.session.document_id()
             && *revision == self.session.rev()
-            && *protected == self.session.password.is_some()
+            && *loses_password == self.export_loses_password(format)
         {
             self.pick_export_destination(format);
         }
+    }
+
+    fn export_loses_password(&self, format: &str) -> bool {
+        self.session.password.is_some() && !wordcraft_engine::io::can_encrypt(&format!("copy.{}", crate::print_page::export_file_ext(format)))
     }
 
     fn pick_export_destination(&mut self, ext: &str) {

@@ -1012,3 +1012,13 @@ fn export_docx_copies_the_draft_without_retargeting_it() {
     assert!(saved_text(&copy).contains("Unsaved edit"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn changing_the_draft_invalidates_export_format_consent() {
+    let (mut a, shown) = async_app();
+    a.export_dialog("rtf");
+    let warning = a.dialog.take().expect("format warning");
+    typed(&mut a);
+    a.confirm_export_format(&warning);
+    assert!(shown.borrow().is_empty());
+}

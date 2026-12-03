@@ -1651,22 +1651,16 @@ fn check_errors_dialog(ui: &mut Ui, d: &mut Dialog) -> bool {
 }
 
 fn export_format_loss_dialog(app: &mut WordApp, ui: &mut Ui, d: &Dialog) -> bool {
-    let Dialog::ExportFormatLoss { protected, .. } = d else {
+    let Dialog::ExportFormatLoss { loses_password, .. } = d else {
         return false;
     };
     ui.label(tl!("Some formatting or document features may be lost in the exported copy."));
-    if *protected {
+    if *loses_password {
         ui.label(tl!("The exported copy will not be password protected."));
     }
-    ui.horizontal(|ui| {
-        if ui.button(tl!("Cancel")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            true
-        } else if ui.button(tl!("Continue")).clicked() {
-            app.confirm_export_format(d);
-            true
-        } else {
-            false
-        }
-    })
-    .inner
+    let (proceed, cancel) = buttons(ui, tl!("Continue"));
+    if proceed && !cancel {
+        app.confirm_export_format(d);
+    }
+    proceed || cancel
 }

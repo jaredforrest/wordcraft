@@ -336,7 +336,7 @@ pub enum Dialog {
         format: String,
         document: u64,
         revision: u64,
-        protected: bool,
+        loses_password: bool,
     },
     DiscardRecovery {
         id: String,
