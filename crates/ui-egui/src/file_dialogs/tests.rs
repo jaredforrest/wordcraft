@@ -492,6 +492,9 @@ fn export_pdf_without_a_path_asks_where_to_save() {
     let (mut a, shown) = async_app();
     let r = a.run("file.exportPdf", json!({})).unwrap();
     assert_eq!(r, json!({"exported": false}));
+    assert!(shown.borrow().is_empty(), "confirmation comes before the destination picker");
+    let warning = a.dialog.take().expect("format warning");
+    a.confirm_export_format(&warning);
     assert_eq!(shown.borrow()[0].0, FileDialogRequest::Save { name: format!("{}.pdf", a.title_stem()), dir: None });
     let dir = scratch("export-pdf");
     let picked = dir.join("out.pdf");
@@ -614,6 +617,8 @@ fn file_commands_without_a_path_ask_for_one() {
     answer(&shown, None);
     a.poll_file_dialog();
     a.run("file.exportPng", json!({})).unwrap();
+    let warning = a.dialog.take().expect("format warning");
+    a.confirm_export_format(&warning);
     assert!(matches!(shown.borrow()[0].0, FileDialogRequest::Save { ref name, .. } if name.ends_with(".png")));
 }
 
@@ -872,6 +877,8 @@ fn late_export_picker_does_not_write_an_edited_document() {
     let (mut app, shown) = async_app();
     typed(&mut app);
     app.run("file.exportPng", json!({})).unwrap();
+    let warning = app.dialog.take().expect("format warning");
+    app.confirm_export_format(&warning);
     app.run("text.insert", json!({"text": "Edit after opening the picker"})).unwrap();
 
     answer(&shown, path.to_str());
