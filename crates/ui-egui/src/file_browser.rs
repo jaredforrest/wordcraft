@@ -982,6 +982,9 @@ mod tests {
         };
         let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), services);
         a.export_dialog("rtf");
+        assert!(a.file_dialog.is_none(), "the format warning precedes the system dialog");
+        let warning = a.dialog.take().expect("format warning");
+        a.confirm_export_format(&warning);
         assert!(a.file_dialog.is_some(), "waiting on the system dialog");
         a.run("ui.fileBrowser", json!({"purpose": "export"})).unwrap();
         assert!(a.file_dialog.is_none(), "the system dialog is given up");

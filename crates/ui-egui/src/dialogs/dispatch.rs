@@ -41,6 +41,7 @@ pub(super) fn body(app: &mut WordApp, ui: &mut Ui, d: &mut Dialog) -> bool {
         Dialog::PasteSpecial { .. } => paste_special_dialog(app, ui, d),
         Dialog::About { .. } => about_dialog(ui, d),
         Dialog::FontDownload { fonts, dont_show } => crate::font_download::body(app, ui, fonts, dont_show),
+        Dialog::ExportFormatLoss { .. } => export_format_loss_dialog(app, ui, d),
         Dialog::DiscardRecovery { .. } => discard_recovery_dialog(app, ui, d),
         Dialog::SaveChanges { .. } => save_changes_dialog(app, ui, d),
         Dialog::RecipientList { fields, rows, message, filter } => recipient_list(app, ui, fields, rows, message, filter),
@@ -1647,4 +1648,25 @@ fn check_errors_dialog(ui: &mut Ui, d: &mut Dialog) -> bool {
     ui.label(egui::RichText::new(crate::i18n::fmt(tl!("Recipients: {count}"), &[("count", &records.to_string())])).weak());
     let (ok, cancel) = buttons(ui, tl!("Close"));
     ok || cancel
+}
+
+fn export_format_loss_dialog(app: &mut WordApp, ui: &mut Ui, d: &Dialog) -> bool {
+    let Dialog::ExportFormatLoss { protected, .. } = d else {
+        return false;
+    };
+    ui.label(tl!("Some formatting or document features may be lost in the exported copy."));
+    if *protected {
+        ui.label(tl!("The exported copy will not be password protected."));
+    }
+    ui.horizontal(|ui| {
+        if ui.button(tl!("Cancel")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            true
+        } else if ui.button(tl!("Continue")).clicked() {
+            app.confirm_export_format(d);
+            true
+        } else {
+            false
+        }
+    })
+    .inner
 }

@@ -332,6 +332,12 @@ pub enum Dialog {
         tab: u8,
     },
     /// Confirm before deleting a recovery copy.
+    ExportFormatLoss {
+        format: String,
+        document: u64,
+        revision: u64,
+        protected: bool,
+    },
     DiscardRecovery {
         id: String,
         name: String,
@@ -558,6 +564,7 @@ impl Dialog {
             Dialog::About { .. } => "about",
             Dialog::FontDownload { .. } => "fontDownload",
             Dialog::SaveChanges { .. } => "saveChanges",
+            Dialog::ExportFormatLoss { .. } => "exportFormatLoss",
             Dialog::DiscardRecovery { .. } => "discardRecovery",
             Dialog::RecipientList { .. } => "recipientList",
             Dialog::SelectTable { .. } => "selectTable",

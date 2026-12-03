@@ -579,6 +579,29 @@ impl WordApp {
 
     /// File › Export: ask where to save a copy in this format, then write it.
     pub(crate) fn export_dialog(&mut self, ext: &str) {
+        if !ext.eq_ignore_ascii_case("docx") {
+            self.dialog = Some(crate::dialogs::Dialog::ExportFormatLoss {
+                format: ext.to_owned(),
+                document: self.session.document_id(),
+                revision: self.session.rev(),
+                protected: self.session.password.is_some(),
+            });
+            return;
+        }
+        self.pick_export_destination(ext);
+    }
+
+    pub(crate) fn confirm_export_format(&mut self, dialog: &crate::dialogs::Dialog) {
+        if let crate::dialogs::Dialog::ExportFormatLoss { format, document, revision, protected } = dialog
+            && *document == self.session.document_id()
+            && *revision == self.session.rev()
+            && *protected == self.session.password.is_some()
+        {
+            self.pick_export_destination(format);
+        }
+    }
+
+    fn pick_export_destination(&mut self, ext: &str) {
         let name = format!("{}.{}", self.title_stem(), crate::print_page::export_file_ext(ext));
         // A refusal or failure is reported by `finish_pick` itself (Export page and status bar).
         let _ = self.ask_file(FileDialogRequest::Save { name, dir: None }, AfterPick::Export { ext: ext.to_string() });
