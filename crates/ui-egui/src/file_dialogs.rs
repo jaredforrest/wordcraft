@@ -101,6 +101,7 @@ pub(crate) struct PendingDialog {
     rx: Receiver<FileDialogAnswer>,
     req: FileDialogRequest,
     after: AfterPick,
+    export_origin: Option<(u64, u64)>,
 }
 
 /// How asking for a file went.
@@ -139,7 +140,9 @@ impl WordApp {
         }
         if let Some(show) = &self.services.file_dialog {
             let rx = show(req.clone());
-            self.file_dialog = Some(PendingDialog { rx, req, after });
+            let export_origin = matches!(after, AfterPick::Export { .. } | AfterPick::PrintPdf { .. })
+                .then(|| (self.session.document_id(), self.session.rev()));
+            self.file_dialog = Some(PendingDialog { rx, req, after, export_origin });
             // A host that answered at once (or failed to show anything) is handled right away.
             return self.poll_file_dialog().map_or(Asked::Pending, Asked::Done);
         }
@@ -162,6 +165,13 @@ impl WordApp {
             Some(Err(TryRecvError::Disconnected)) => Ok(Vec::new()),
         };
         let d = self.file_dialog.take()?;
+        if d.export_origin.is_some_and(|origin| origin != (self.session.document_id(), self.session.rev())) {
+            if matches!(answer, Ok(ref paths) if paths.is_empty()) {
+                return Some(Ok(json!({"cancelled": true})));
+            }
+            let error = tl!("The document changed while choosing an export destination. Reopen the export.").to_string();
+            return Some(Err(self.fail_export(error)));
+        }
         match answer {
             Ok(picked) => Some(self.finish_picks(d.after, picked)),
             Err(reason) => {

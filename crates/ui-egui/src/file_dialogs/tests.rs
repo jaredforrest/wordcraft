@@ -266,6 +266,7 @@ fn giving_up_a_file_dialog_cancels_the_host_request() {
         rx,
         req: FileDialogRequest::Save { name: "Document1.docx".into(), dir: None },
         after: AfterPick::Export { ext: "pdf".into() },
+        export_origin: None,
     });
     a.give_up_file_dialog();
     assert!(cancelled.get(), "the host is told to stop waiting");
@@ -862,4 +863,22 @@ fn many_failed_fonts_end_with_a_count() {
     a.add_fonts(paths).unwrap();
     let msg = a.status_msg.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
     assert_eq!(msg, "Added 0 fonts; 5 couldn't be read: f0.ttf, f1.ttf, f2.ttf and 2 more");
+}
+
+#[test]
+fn late_export_picker_does_not_write_an_edited_document() {
+    let dir = scratch("changed-export");
+    let path = dir.join("copy.png");
+    let (mut app, shown) = async_app();
+    typed(&mut app);
+    app.run("file.exportPng", json!({})).unwrap();
+    app.run("text.insert", json!({"text": "Edit after opening the picker"})).unwrap();
+
+    answer(&shown, path.to_str());
+    let error = app.poll_file_dialog().unwrap().unwrap_err();
+    assert!(error.contains("document changed"), "{error}");
+    assert!(!path.exists());
+    assert!(app.session.dirty);
+    assert!(body_text(&app).contains("Edit after opening the picker"));
+    std::fs::remove_dir_all(dir).unwrap();
 }
