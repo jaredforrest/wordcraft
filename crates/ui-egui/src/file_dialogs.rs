@@ -420,9 +420,9 @@ impl WordApp {
                     }
                     // Word XML even over a Word 2003 XML file, which a save by path would keep.
                     let format = if ext == "xml" { wordcraft_engine::cmd::file::FORMAT_FLAT_OPC } else { crate::print_page::EXPORT_WORD_2003 };
-                    self.run("file.saveAs", json!({"path": path, "format": format}))
+                    self.run("file.exportCopy", json!({"path": path, "format": format}))
                 } else {
-                    self.run("file.saveAs", json!({"path": path}))
+                    self.run("file.exportCopy", json!({"path": path}))
                 };
                 match &r {
                     Ok(_) => {

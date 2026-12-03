@@ -102,6 +102,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("file.encrypt", "Encrypt with Password", "File › Info › Protect Document", encrypt)
             .params(r#"{"password": string (Word packages and OpenDocument text files (.odt, .ott) are saved encrypted with it) | null or "" (saved unencrypted)}"#)
             .pure(),
+        CommandSpec::new("file.exportCopy", "Export a Copy", "File › Export", export_copy)
+            .params(r#"{"path": string, "format"?: "wordml2003" | "flatopc"}"#)
+            .pure(),
         CommandSpec::new("file.exportPdf", "Export PDF", "File › Export", |s, v| {
             // No path (the command search, say): the app asks where to save, as File › Export
             // does, instead of failing on the required parameter (#2313).
@@ -461,6 +464,26 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         s.md_file = super::md_source::FileText::saved(exact.filter(|_| super::md_source::is_markdown_file(&path)));
     }
     Ok(json!({"saved": true, "path": path.to_string_lossy(), "encrypted": encrypted, "rewritten": rewritten}))
+}
+
+fn export_copy(s: &mut Session, v: &Value) -> CmdResult {
+    let path = p::str(v, "path").filter(|path| !path.is_empty()).ok_or_else(|| CmdError::Params("An export destination is required".into()))?;
+    let path = std::path::Path::new(path);
+    if s.path.as_deref().is_some_and(|source| {
+        source == path || std::fs::canonicalize(source).ok().is_some_and(|source| std::fs::canonicalize(path).is_ok_and(|target| target == source))
+    }) {
+        return Err(CmdError::Params("An export copy cannot replace the working document".into()));
+    }
+    let mut opts = export_options(s, v);
+    match v.get("format").filter(|format| !format.is_null()) {
+        None => opts.word2003 = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xml")) && is_word_2003_file(path),
+        Some(format) if matches!(format.as_str(), Some(FORMAT_WORD_2003 | FORMAT_FLAT_OPC)) && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xml")) => {},
+        Some(_) => return Err(CmdError::Params("The selected format requires an XML destination".into())),
+    }
+    let password = s.password.as_ref().map(crate::io::Password::as_str).filter(|_| crate::io::can_encrypt(&path.to_string_lossy()));
+    let copy = super::insert::saved_copy(s);
+    crate::io::save_path_with(path, copy.as_ref().unwrap_or(&s.doc), password, &opts).map_err(CmdError::Failed)?;
+    Ok(json!({"exported": true, "path": path}))
 }
 
 /// Does `path` hold a Word 2003 XML Document already (so a plain save keeps that format)?

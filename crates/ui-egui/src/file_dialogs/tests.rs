@@ -988,3 +988,27 @@ fn save_continuation_must_match_the_picker_document() {
     assert!(app.session.dirty);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn export_docx_copies_the_draft_without_retargeting_it() {
+    let dir = scratch("native-export-copy");
+    let source = dir.join("working.docx");
+    let copy = dir.join("copy.docx");
+    let (mut app, _) = async_app();
+    typed(&mut app);
+    app.run("file.save", json!({"path": source})).unwrap();
+    app.run("text.insert", json!({"text": "Unsaved edit"})).unwrap();
+    let before = app.session.doc.clone();
+    let revision = app.session.rev();
+    let source_bytes = std::fs::read(&source).unwrap();
+
+    app.finish_pick(AfterPick::Export { ext: "docx".into() }, Some(copy.to_string_lossy().into_owned())).unwrap();
+
+    assert_eq!(app.session.path.as_deref(), Some(source.as_path()));
+    assert_eq!(app.session.doc, before);
+    assert_eq!(app.session.rev(), revision);
+    assert!(app.session.dirty);
+    assert_eq!(std::fs::read(source).unwrap(), source_bytes);
+    assert!(saved_text(&copy).contains("Unsaved edit"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
