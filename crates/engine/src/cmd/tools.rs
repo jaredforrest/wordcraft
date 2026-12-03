@@ -108,6 +108,12 @@ pub fn specs() -> Vec<CommandSpec> {
             s.run("review.restrict", &json!({"mode": mode}))
         })
         .params(r#"{"mode": "none|readOnly|comments|trackedChanges"}"#),
+        CommandSpec::new("file.history", "Persistent Version History", "File › Info", |s,v| {
+            #[cfg(target_os = "linux")]
+            { crate::lumen_history::command(s,v) }
+            #[cfg(not(target_os = "linux"))]
+            { let _=(s,v);Err(CmdError::Failed("Persistent local history is unavailable on this platform".into())) }
+        }).params(r#"{"action"?: "list|capture|preview|restore", "id"?: string, "label"?: string, "document"?: number, "revision"?: number, "allowDiscard"?: bool, "historyPassword"?: string}"#).pure(),
         CommandSpec::new("file.versions", "Version History", "File › Info", |s, v| {
             if let Some(label) = p::str(v, "save") {
                 s.versions.push((label.to_string(), super::now_iso(), s.doc.clone()));

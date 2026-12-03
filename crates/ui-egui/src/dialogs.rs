@@ -168,6 +168,7 @@ pub enum Dialog {
     /// Finish & Merge replaces the document (see [`WordApp::run`]); `then` runs once it is
     /// answered (`ui.saveChanges`), and only while the document it asked about
     /// (`Session::document_id`) is still the one open.
+    VersionHistory { state: crate::history_ui::HistoryDialog },
     FormatLoss { request: u64, format: String, copy: bool, loses_password: bool },
     SaveChanges {
         name: String,
@@ -639,6 +640,7 @@ impl Dialog {
             Dialog::PasteSpecial { .. } => "pasteSpecial",
             Dialog::About { .. } => "about",
             Dialog::SaveChanges { .. } => "saveChanges",
+            Dialog::VersionHistory { .. } => "versionHistory",
             Dialog::FormatLoss { .. } => "formatLoss",
             Dialog::RecipientList { .. } => "recipientList",
             Dialog::InsertMergeField { .. } => "insertMergeField",
@@ -928,6 +930,7 @@ pub fn show(app: &mut WordApp, ctx: &egui::Context) {
         Dialog::PasteSpecial { .. } => "Paste Special",
         Dialog::About { .. } => "About WordCraft",
         Dialog::SaveChanges { .. } => "WordCraft",
+        Dialog::VersionHistory { .. } => "Version History",
         Dialog::FormatLoss { .. } => "Confirm Conversion",
         Dialog::RecipientList { .. } => "Recipient List",
         Dialog::InsertMergeField { .. } => "Insert Merge Field",
@@ -942,19 +945,21 @@ pub fn show(app: &mut WordApp, ctx: &egui::Context) {
         Dialog::DefineList { .. } => "Define New Multilevel List",
         Dialog::TrackOptions { .. } => "Track Changes Options",
     };
-    egui::Window::new(tl!(title))
+    let window=egui::Window::new(tl!(title))
         .id(egui::Id::new(("dialog", title)))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, -40.0))
-        .open(&mut open)
-        .show(ctx, |ui| {
+        .open(&mut open);
+    let window=if matches!(&d,Dialog::VersionHistory {..}) {window.fixed_size(egui::vec2((ctx.content_rect().width()-48.0).clamp(280.0,540.0),(ctx.content_rect().height()-120.0).clamp(200.0,640.0)))}else{window};
+    window.show(ctx, |ui| {
             ui.set_min_width(340.0);
             close = body(app, ui, &mut d);
         });
     if open && !close {
         app.dialog = Some(d);
     } else {
+        if matches!(&d,Dialog::VersionHistory {..}) {app.history_owner=None;}
         if let Dialog::FormatLoss { request, .. } = &d { let _ = app.answer_conversion(*request, false); }
         app.canvas.want_focus = true;
     }
@@ -1644,6 +1649,7 @@ fn body(app: &mut WordApp, ui: &mut Ui, d: &mut Dialog) -> bool {
             let (ok, cancel) = buttons(ui, tl!("Close"));
             ok || cancel
         }
+        Dialog::VersionHistory { state } => crate::history_ui::body(app,ui,state),
         Dialog::FormatLoss { request, format, copy, loses_password } => {
             ui.label(egui::RichText::new(format!("Convert to {format}?" )).font(semibold(15.0)));
             ui.label(tl!("This format may not preserve all document features, formatting or review information."));

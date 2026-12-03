@@ -13,6 +13,7 @@ macro_rules! tl {
     };
 }
 
+mod history_ui;
 pub mod backstage;
 pub mod canvas;
 pub mod chrome;
@@ -210,6 +211,7 @@ pub struct WordApp {
     file_dialog: Option<file_dialogs::PendingDialog>,
     conversion: Option<file_dialogs::PendingConversion>,
     conversion_serial: u64,
+    history_owner: Option<history_ui::HistoryOwner>,
     /// File › Info: the property field being typed in and the document revision after its last
     /// keystroke, so one visit's keystrokes make a single undo step (and anything else in
     /// between, such as an Undo, starts a new one).
@@ -275,6 +277,7 @@ impl WordApp {
             file_dialog: None,
             conversion: None,
             conversion_serial: 0,
+            history_owner: None,
             info_editing: None,
         }
     }
@@ -549,6 +552,7 @@ impl WordApp {
         if let Some(what) = req.get("open").and_then(Value::as_str) {
             match what {
                 "openFile" => self.open_dialog(),
+                "history" => self.open_history(),
                 "saveAs" => {
                     self.save_as_dialog();
                 }
@@ -807,6 +811,7 @@ impl WordApp {
         read_aloud::poll(self, ctx);
         self.clear_stale_change_picture();
         self.poll_conversion();
+        history_ui::retire_if_detached(self);
         let _ = self.poll_file_dialog();
         self.drain_inbox();
         self.autosave_tick(now_ms());
