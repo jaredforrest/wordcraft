@@ -58,6 +58,25 @@ pub(crate) struct PendingDialog {
     owner: DialogOwner,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type ConfirmedOutput = wordcraft_engine::CapturedOutput;
+#[cfg(target_arch = "wasm32")]
+type ConfirmedOutput = ();
+
+pub(crate) struct PendingConversion {
+    request: u64,
+    owner: DialogOwner,
+    after: AfterPick,
+    picked: Option<String>,
+    output: Option<ConfirmedOutput>,
+}
+
+fn lossy_format(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let extension = lower.rsplit('.').next().unwrap_or("");
+    matches!(extension, "odt" | "rtf" | "html" | "htm" | "xhtml" | "md" | "markdown" | "tex" | "latex" | "ltx" | "txt" | "text" | "pdf" | "png")
+}
+
 /// The document and operation context that requested a native chooser.
 /// A late host answer must never act on whichever document is current later.
 struct DialogOwner {
@@ -144,7 +163,7 @@ impl WordApp {
     /// Ask the host for a file and do `after` with the answer: now for a blocking dialog, on a
     /// later frame for an asynchronous one. Ignored while another dialog is open.
     pub(crate) fn ask_file(&mut self, req: FileDialogRequest, after: AfterPick) -> Asked {
-        if self.file_dialog.is_some() {
+        if self.file_dialog.is_some() || self.conversion.is_some() {
             log::debug!("file dialog already open; ignoring {req:?}");
             self.status(tl!("A file dialog is already open."));
             return Asked::Busy;
@@ -188,14 +207,21 @@ impl WordApp {
             return Err(message.to_string());
         }
         let result = self.finish_pick(after, picked);
-        if result.is_err() {
+        if let Err(error) = &result {
             self.ui.backstage = false;
+            self.status(error.clone());
         }
         result
     }
 
     /// Do what the dialog was for with the picked path (`None`: the user cancelled).
     fn finish_pick(&mut self, after: AfterPick, picked: Option<String>) -> Result<Value, String> {
+        if matches!(after, AfterPick::SaveAs(_)) && picked.as_deref().is_some_and(|path| self.conversion_required(path)) {
+            return self.begin_conversion(after, picked);
+        }
+        self.finish_pick_confirmed(after, picked, None)
+    }
+    fn finish_pick_confirmed(&mut self, after: AfterPick, picked: Option<String>, output: Option<ConfirmedOutput>) -> Result<Value, String> {
         match after {
             AfterPick::OpenDocument => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
@@ -216,7 +242,11 @@ impl WordApp {
             }
             AfterPick::Export { ext } => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
-                let r = if ext == "png" { self.run("file.exportPng", json!({"path": path})) } else { self.run("file.saveAs", json!({"path": path})) };
+                let actual = std::path::Path::new(&path).extension().and_then(|value| value.to_str()).unwrap_or("");
+                if !actual.eq_ignore_ascii_case(&ext) {
+                    return Err(format!("The selected filename must end in .{ext} for this export. Choose the matching export format to convert the document."));
+                }
+                let r = if ext == "png" { self.run("file.exportPng", json!({"path": path})) } else { self.run("file.exportCopy", json!({"path": path})) };
                 if r.is_ok() {
                     self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &path)]));
                 }
@@ -224,8 +254,11 @@ impl WordApp {
             }
             AfterPick::SaveAs(after) => {
                 let saved = picked.is_some_and(|path| {
-                    self.run("file.save", json!({"path": path})).inspect_err(|_| self.ui.backstage = false)
-                        .is_ok_and(|v| v.get("saved").and_then(Value::as_bool) == Some(true))
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let result = match output { Some(output) => self.save_confirmed(output), None => self.run("file.save", json!({"path": path})) };
+                    #[cfg(target_arch = "wasm32")]
+                    let result = { let _ = output; self.run("file.save", json!({"path": path})) };
+                    result.inspect_err(|_| self.ui.backstage = false).is_ok_and(|v| v.get("saved").and_then(Value::as_bool) == Some(true))
                 });
                 match after {
                     AfterSave::Nothing => Ok(json!({"saved": saved})),
@@ -259,8 +292,68 @@ impl WordApp {
 
     /// File › Export: ask where to save a copy in this format, then write it.
     pub(crate) fn export_dialog(&mut self, ext: &str) {
+        if self.conversion_required(&format!("document.{ext}")) {
+            if let Err(error) = self.begin_conversion(AfterPick::Export { ext: ext.to_string() }, None) { self.ui.backstage = false; self.status(error); }
+        }
+        else { let _ = self.pick_export_copy(ext); }
+    }
+    fn pick_export_copy(&mut self, ext: &str) -> Asked {
         let name = format!("{}.{ext}", self.title_stem());
-        let _ = self.ask_file(FileDialogRequest::Save { name }, AfterPick::Export { ext: ext.to_string() });
+        self.ask_file(FileDialogRequest::Save { name }, AfterPick::Export { ext: ext.to_string() })
+    }
+    fn conversion_required(&self, name: &str) -> bool {
+        lossy_format(name) || (self.session.password.is_some() && !wordcraft_engine::io::can_encrypt(name))
+    }
+    fn begin_conversion(&mut self, after: AfterPick, picked: Option<String>) -> Result<Value, String> {
+        if self.file_dialog.is_some() || self.conversion.is_some() || self.dialog.is_some() { return Err("Another file operation or decision is already open".into()); }
+        let request = self.conversion_serial.checked_add(1).ok_or("No conversion request identity remains")?;
+        let (format, copy) = match &after {
+            AfterPick::Export { ext } => (ext.clone(), true),
+            AfterPick::SaveAs(_) => (picked.as_deref().ok_or("A selected output is required")?.rsplit('.').next().unwrap_or("").to_string(), false),
+            _ => return Err("This operation is not a conversion".into()),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let output = if !copy && self.services.download.is_none() {
+            Some(wordcraft_engine::capture_output(std::path::Path::new(picked.as_deref().ok_or("A selected output is required")?))?)
+        } else { None };
+        #[cfg(target_arch = "wasm32")]
+        let output = {
+            if !copy && self.services.download.is_none() { return Err("Confirmed filesystem output is unavailable".into()); }
+            None
+        };
+        let owner = DialogOwner::capture(self, &after);
+        self.conversion_serial = request;
+        let output_name = picked.as_deref().map(str::to_string).unwrap_or_else(|| format!("document.{format}"));
+        let loses_password = self.session.password.is_some() && !wordcraft_engine::io::can_encrypt(&output_name);
+        self.conversion = Some(PendingConversion { request, owner, after, picked, output });
+        self.dialog = Some(crate::dialogs::Dialog::FormatLoss { request, format: format.to_ascii_uppercase(), copy, loses_password });
+        self.ui.backstage = false;
+        self.canvas.focused = false;
+        Ok(json!({"pending": "formatLoss"}))
+    }
+    pub(crate) fn answer_conversion(&mut self, request: u64, confirm: bool) -> Result<Value, String> {
+        if self.conversion.as_ref().is_none_or(|value| value.request != request) { return Err("The conversion request is no longer current".into()); }
+        let pending = self.conversion.take().ok_or("The conversion request is unavailable")?;
+        if matches!(self.dialog.as_ref(), Some(crate::dialogs::Dialog::FormatLoss { request: current, .. }) if *current == request) { self.dialog = None; }
+        if !confirm { return Ok(json!({"cancelled": true})); }
+        if !pending.owner.matches(self, &pending.after) {
+            let message = "The document changed while confirming conversion. Please reopen the operation.";
+            self.ui.backstage = false; self.status(message); return Err(message.into());
+        }
+        if let AfterPick::Export { ext } = &pending.after {
+            return match self.pick_export_copy(ext) { Asked::Done(result) => result, Asked::Pending => Ok(json!({"pending": "export"})), Asked::Busy => Err("Another file dialog is open".into()) };
+        }
+        self.finish_pick_confirmed(pending.after, pending.picked, pending.output)
+    }
+    pub(crate) fn poll_conversion(&mut self) {
+        let Some(pending) = &self.conversion else { return };
+        let attached = matches!(self.dialog.as_ref(), Some(crate::dialogs::Dialog::FormatLoss { request, .. }) if *request == pending.request);
+        let valid = pending.owner.matches(self, &pending.after);
+        if !attached { self.conversion = None; }
+        else if !valid {
+            self.conversion = None; self.dialog = None; self.ui.backstage = false; self.canvas.want_focus = true;
+            self.status("The document changed while confirming conversion. Please reopen the operation.");
+        }
     }
 
     pub(crate) fn open_dialog(&mut self) {
@@ -586,5 +679,83 @@ mod tests {
         assert!(a.session.dirty);
         assert!(body_text(&a).contains(UNSAVED));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn conversion_request(app:&WordApp)->u64 { match app.dialog.as_ref() { Some(crate::dialogs::Dialog::FormatLoss { request, .. })=>*request,_=>panic!("Expected conversion decision") } }
+    fn conversion_facts(app:&WordApp)->Value { json!({"document":&app.session.doc,"path":&app.session.path,"dirty":app.session.dirty,"selection":&app.session.sel,"identity":app.session.document_id(),"revision":app.session.rev()}) }
+    #[test]
+    fn copy_confirmation_native_copy_preserves_the_working_document() {
+        let dir=scratch("copy-state");let target=dir.join("copy.docx");let(mut a,shown)=async_app();typed(&mut a);let before=conversion_facts(&a);
+        a.export_dialog("docx");answer(&shown,Some(&target.to_string_lossy()));a.poll_file_dialog().unwrap().unwrap();assert_eq!(conversion_facts(&a),before);assert!(saved_text(&target).contains(UNSAVED));std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn copy_confirmation_export_suffix_mismatch_never_writes_or_changes_the_document() {
+        let dir=scratch("copy-suffix");
+        for (requested, chosen) in [("docx","copy.odt"),("docx","copy.rtf"),("png","copy.odt"),("odt","copy.rtf")] {
+            let target=dir.join(chosen);std::fs::write(&target,b"Existing selected output").unwrap();
+            let(mut a,shown)=async_app();typed(&mut a);let before=conversion_facts(&a);
+            a.export_dialog(requested);if lossy_format(requested) { let request=conversion_request(&a);a.answer_conversion(request,true).unwrap(); }
+            answer(&shown,Some(&target.to_string_lossy()));assert!(a.poll_file_dialog().unwrap().is_err());
+            assert_eq!(std::fs::read(&target).unwrap(),b"Existing selected output");assert_eq!(conversion_facts(&a),before);
+            assert!(a.status_msg.as_ref().is_some_and(|(message,_)|message.contains("selected filename must end")));
+        }
+        let target=dir.join("copy.DOCX");let(mut a,shown)=async_app();typed(&mut a);a.export_dialog("docx");answer(&shown,Some(&target.to_string_lossy()));a.poll_file_dialog().unwrap().unwrap();assert!(saved_text(&target).contains(UNSAVED));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn copy_confirmation_loss_warning_cancel_never_starts_a_picker_or_exposes_owner_facts() {
+        for ext in ["odt","rtf","html","htm","xhtml","md","markdown","tex","latex","ltx","txt","text","pdf","png","json"] {
+            let(mut a,shown)=async_app();typed(&mut a);a.execute("file.encrypt",json!({"password":"Synthetic private owner"})).unwrap();let before=conversion_facts(&a);let password=a.session.password.clone();
+            a.export_dialog(ext);let request=conversion_request(&a);assert!(shown.borrow().is_empty());assert!(matches!(a.dialog,Some(crate::dialogs::Dialog::FormatLoss { loses_password:true,.. })));let serialized=serde_json::to_string(&a.dialog).unwrap();assert!(!serialized.contains("Synthetic private owner")&&!serialized.contains(UNSAVED));a.answer_conversion(request,false).unwrap();assert!(shown.borrow().is_empty());assert!(a.conversion.is_none());assert_eq!(conversion_facts(&a),before);assert_eq!(a.session.password,password);
+        }
+    }
+    #[test]
+    fn copy_confirmation_protected_json_save_as_requires_explicit_decision() {
+        let dir=scratch("protected-json-consent");let target=dir.join("copy.json");let(mut a,shown)=async_app();typed(&mut a);a.execute("file.encrypt",json!({"password":"Synthetic private owner"})).unwrap();let before=conversion_facts(&a);
+        a.save_as_dialog();answer(&shown,Some(&target.to_string_lossy()));assert_eq!(a.poll_file_dialog().unwrap().unwrap()["pending"],"formatLoss");assert!(matches!(a.dialog,Some(crate::dialogs::Dialog::FormatLoss { loses_password:true,.. })));let request=conversion_request(&a);a.answer_conversion(request,false).unwrap();assert_eq!(conversion_facts(&a),before);assert!(!target.exists());std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn copy_confirmation_stale_or_retired_request_cannot_start_a_different_export() {
+        let(mut a,shown)=async_app();typed(&mut a);a.export_dialog("odt");let first=conversion_request(&a);a.answer_conversion(first,false).unwrap();a.export_dialog("rtf");let current=conversion_request(&a);assert!(current>first);assert!(a.answer_conversion(first,true).is_err());assert_eq!(conversion_request(&a),current);
+        a.execute("text.insert",json!({"text":"Newer edits"})).unwrap();let before=conversion_facts(&a);assert!(a.answer_conversion(current,true).is_err());assert!(shown.borrow().is_empty());assert_eq!(conversion_facts(&a),before);
+    }
+    #[test]
+    fn copy_confirmation_cancel_and_valid_continue_preserve_owned_output_semantics() {
+        let dir=scratch("copy-consent");let target=dir.join("copy.odt");let(mut a,shown)=async_app();typed(&mut a);let before=conversion_facts(&a);a.export_dialog("odt");let request=conversion_request(&a);a.answer_conversion(request,true).unwrap();assert!(a.file_dialog_open());answer(&shown,Some(&target.to_string_lossy()));a.poll_file_dialog().unwrap().unwrap();assert_eq!(conversion_facts(&a),before);assert!(saved_text(&target).contains(UNSAVED));std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn copy_confirmation_save_as_aliases_require_the_same_loss_decision() {
+        let dir=scratch("save-alias-consent");
+        for ext in ["text","htm","xhtml","markdown","latex","ltx"] {
+            let target=dir.join(format!("copy.{ext}"));let(mut a,shown)=async_app();typed(&mut a);let before=conversion_facts(&a);
+            a.save_as_dialog();answer(&shown,Some(&target.to_string_lossy()));assert_eq!(a.poll_file_dialog().unwrap().unwrap()["pending"],"formatLoss");
+            let request=conversion_request(&a);assert!(!target.exists());a.answer_conversion(request,false).unwrap();assert!(!target.exists());assert_eq!(conversion_facts(&a),before);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn copy_confirmation_save_as_cancel_retains_document_and_existing_destination() {
+        let dir=scratch("save-consent-cancel");let target=dir.join("copy.odt");std::fs::write(&target,b"Existing output").unwrap();let(mut a,shown)=async_app();typed(&mut a);let before=conversion_facts(&a);a.save_as_dialog();answer(&shown,Some(&target.to_string_lossy()));assert_eq!(a.poll_file_dialog().unwrap().unwrap()["pending"],"formatLoss");let request=conversion_request(&a);assert_eq!(std::fs::read(&target).unwrap(),b"Existing output");a.answer_conversion(request,false).unwrap();assert_eq!(conversion_facts(&a),before);assert_eq!(std::fs::read(&target).unwrap(),b"Existing output");std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn copy_confirmation_save_as_changed_destination_refuses_without_false_saved_state() {
+        let dir=scratch("save-consent-change");let target=dir.join("copy.odt");std::fs::write(&target,b"Existing output").unwrap();let(mut a,shown)=async_app();typed(&mut a);let before=conversion_facts(&a);a.save_as_dialog();answer(&shown,Some(&target.to_string_lossy()));a.poll_file_dialog().unwrap().unwrap();let request=conversion_request(&a);std::fs::write(&target,b"Newer output contents").unwrap();assert_eq!(a.answer_conversion(request,true).unwrap()["saved"],false);assert_eq!(conversion_facts(&a),before);assert_eq!(std::fs::read(&target).unwrap(),b"Newer output contents");assert!(a.status_msg.as_ref().is_some_and(|(message,_)|message.contains("confirmed output file changed")));std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn copy_confirmation_save_as_valid_continue_keeps_existing_save_policy() {
+        let dir=scratch("save-consent-success");let target=dir.join("copy.odt");let(mut a,shown)=async_app();typed(&mut a);a.save_as_dialog();answer(&shown,Some(&target.to_string_lossy()));a.poll_file_dialog().unwrap().unwrap();let request=conversion_request(&a);assert_eq!(a.answer_conversion(request,true).unwrap()["saved"],true);assert_eq!(a.session.path.as_deref(),Some(target.as_path()));assert!(!a.session.dirty);assert!(saved_text(&target).contains(UNSAVED));std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn copy_confirmation_replaced_document_and_detached_dialog_retire_without_clearing_newer_intent() {
+        let(mut a,shown)=async_app();typed(&mut a);a.export_dialog("odt");a.execute("file.new",json!({})).unwrap();typed(&mut a);let before=conversion_facts(&a);a.poll_conversion();assert!(a.conversion.is_none());assert!(shown.borrow().is_empty());assert_eq!(conversion_facts(&a),before);
+        a.export_dialog("odt");a.dialog=Some(crate::dialogs::Dialog::About { tab: 0 });a.poll_conversion();assert!(a.conversion.is_none());assert!(matches!(a.dialog,Some(crate::dialogs::Dialog::About { .. })));
+    }
+
+    #[test]
+    fn copy_confirmation_download_host_keeps_existing_copy_support_without_stamping() {
+        let(mut a,_)=async_app();typed(&mut a);let before=conversion_facts(&a);let downloads:Rc<RefCell<Vec<(String,Vec<u8>)>>>=Rc::default();let received=downloads.clone();
+        a.services.download=Some(Box::new(move |name,bytes| {received.borrow_mut().push((name.to_string(),bytes.to_vec()));Ok(())}));
+        a.execute("file.exportCopy",json!({"path":"copy.docx"})).unwrap();assert_eq!(conversion_facts(&a),before);let values=downloads.borrow();assert_eq!(values.len(),1);assert_eq!(values[0].0,"copy.docx");assert!(values[0].1.starts_with(b"PK"));drop(values);
+        a.services.download=Some(Box::new(|_,_|Err("Synthetic unavailable download".into())));assert!(a.execute("file.exportCopy",json!({"path":"refused.docx"})).is_err());assert_eq!(conversion_facts(&a),before);
     }
 }

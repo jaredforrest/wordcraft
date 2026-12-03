@@ -208,6 +208,8 @@ pub struct WordApp {
     autosave_path: Option<std::path::PathBuf>,
     /// The file dialog the host is showing, and what its answer is for ([`file_dialogs`]).
     file_dialog: Option<file_dialogs::PendingDialog>,
+    conversion: Option<file_dialogs::PendingConversion>,
+    conversion_serial: u64,
     /// File › Info: the property field being typed in and the document revision after its last
     /// keystroke, so one visit's keystrokes make a single undo step (and anything else in
     /// between, such as an Undo, starts a new one).
@@ -271,6 +273,8 @@ impl WordApp {
             change_picture_target: None,
             recipient_list_pending: false,
             file_dialog: None,
+            conversion: None,
+            conversion_serial: 0,
             info_editing: None,
         }
     }
@@ -373,7 +377,7 @@ impl WordApp {
             return r;
         }
         // Web: saving and exporting become downloads.
-        if self.services.download.is_some() && matches!(id, "file.save" | "file.saveAs" | "file.exportPdf" | "file.exportPng") {
+        if self.services.download.is_some() && matches!(id, "file.save" | "file.saveAs" | "file.exportCopy" | "file.exportPdf" | "file.exportPng") {
             let name = params.get("path").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| self.default_save_name());
             let name = if id == "file.exportPdf" && !name.ends_with(".pdf") { format!("{name}.pdf") } else { name };
             // A save with a password encrypts this and later saves (`file.save`'s `password`).
@@ -391,7 +395,7 @@ impl WordApp {
             }
             // Word documents are encrypted with the document's password, if it has one.
             let password =
-                if matches!(id, "file.save" | "file.saveAs") { self.session.password.as_ref().map(wordcraft_engine::Password::as_str) } else { None };
+                if matches!(id, "file.save" | "file.saveAs" | "file.exportCopy") { self.session.password.as_ref().map(wordcraft_engine::Password::as_str) } else { None };
             let bytes = wordcraft_engine::io::save_bytes_with(&name, &self.session.doc, password)?;
             if let Some(d) = &self.services.download
                 && let Err(e) = d(&name, &bytes)
@@ -410,6 +414,9 @@ impl WordApp {
         }
         let document = self.session.document_id();
         let r = self.session.run(id, &params).map_err(|e| e.to_string());
+        self.finish_engine_command(id, document, r)
+    }
+    fn finish_engine_command(&mut self, id: &str, document: u64, r: Result<Value, String>) -> Result<Value, String> {
         // When the document has been replaced (not when Open only showed its picker), a pending
         // "Save changes?" and AutoSave's go-ahead were both about the old one.
         if self.session.document_id() != document {
@@ -431,6 +438,13 @@ impl WordApp {
             self.status(e.clone());
         }
         r
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_confirmed(&mut self, output: wordcraft_engine::CapturedOutput) -> Result<Value, String> {
+        let document = self.session.document_id();
+        let result = self.session.save_confirmed(output).map_err(|error| error.to_string());
+        self.finish_engine_command("file.save", document, result)
     }
 
     /// Answer the Save Changes prompt: Save (through Save As for a new document) and carry on,
@@ -792,6 +806,7 @@ impl WordApp {
         zotero::poll(self, ctx);
         read_aloud::poll(self, ctx);
         self.clear_stale_change_picture();
+        self.poll_conversion();
         let _ = self.poll_file_dialog();
         self.drain_inbox();
         self.autosave_tick(now_ms());

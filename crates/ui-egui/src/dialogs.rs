@@ -168,6 +168,7 @@ pub enum Dialog {
     /// Finish & Merge replaces the document (see [`WordApp::run`]); `then` runs once it is
     /// answered (`ui.saveChanges`), and only while the document it asked about
     /// (`Session::document_id`) is still the one open.
+    FormatLoss { request: u64, format: String, copy: bool, loses_password: bool },
     SaveChanges {
         name: String,
         then: String,
@@ -638,6 +639,7 @@ impl Dialog {
             Dialog::PasteSpecial { .. } => "pasteSpecial",
             Dialog::About { .. } => "about",
             Dialog::SaveChanges { .. } => "saveChanges",
+            Dialog::FormatLoss { .. } => "formatLoss",
             Dialog::RecipientList { .. } => "recipientList",
             Dialog::InsertMergeField { .. } => "insertMergeField",
             Dialog::FindRecipient { .. } => "findRecipient",
@@ -926,6 +928,7 @@ pub fn show(app: &mut WordApp, ctx: &egui::Context) {
         Dialog::PasteSpecial { .. } => "Paste Special",
         Dialog::About { .. } => "About WordCraft",
         Dialog::SaveChanges { .. } => "WordCraft",
+        Dialog::FormatLoss { .. } => "Confirm Conversion",
         Dialog::RecipientList { .. } => "Recipient List",
         Dialog::InsertMergeField { .. } => "Insert Merge Field",
         Dialog::FindRecipient { .. } => "Find Recipient",
@@ -952,6 +955,7 @@ pub fn show(app: &mut WordApp, ctx: &egui::Context) {
     if open && !close {
         app.dialog = Some(d);
     } else {
+        if let Dialog::FormatLoss { request, .. } = &d { let _ = app.answer_conversion(*request, false); }
         app.canvas.want_focus = true;
     }
 }
@@ -1639,6 +1643,17 @@ fn body(app: &mut WordApp, ui: &mut Ui, d: &mut Dialog) -> bool {
             }
             let (ok, cancel) = buttons(ui, tl!("Close"));
             ok || cancel
+        }
+        Dialog::FormatLoss { request, format, copy, loses_password } => {
+            ui.label(egui::RichText::new(format!("Convert to {format}?" )).font(semibold(15.0)));
+            ui.label(tl!("This format may not preserve all document features, formatting or review information."));
+            if *loses_password { ui.label(tl!("This format cannot preserve password protection. The converted file will be unencrypted.")); }
+            ui.label(if *copy { tl!("Export writes a copy. Your working document and its unsaved changes remain unchanged.") }
+                else { tl!("Continuing saves the selected converted file. Some features may be lost when it is reopened. Cancel keeps your working document unchanged.") });
+            let (confirm, cancel) = buttons(ui, tl!("Continue"));
+            if cancel { let _ = app.answer_conversion(*request, false); true }
+            else if confirm { let _ = app.answer_conversion(*request, true); true }
+            else { false }
         }
         Dialog::SaveChanges { name, .. } => {
             ui.label(egui::RichText::new(crate::i18n::fmt(tl!("Do you want to save changes to {name}?"), &[("name", name)])).font(semibold(15.0)));

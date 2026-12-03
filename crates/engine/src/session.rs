@@ -236,6 +236,8 @@ pub struct Session {
     pub autocorrect_user: Vec<(String, String)>,
     /// Saved versions: (label, date, document).
     pub versions: Vec<(String, String, Document)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    confirmed_output: Option<(u64, u64, crate::CapturedOutput)>,
     /// Quick Parts / AutoText entries.
     pub building_blocks: std::collections::BTreeMap<String, Fragment>,
     pub autosave: bool,
@@ -333,6 +335,8 @@ impl Session {
             autocorrect_on: true,
             autocorrect_user: Vec::new(),
             versions: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            confirmed_output: None,
             building_blocks: Default::default(),
             autosave: true,
             bib_style: "APA".into(),
@@ -447,6 +451,25 @@ impl Session {
     /// Stamp the document's save metadata (modified time, last modified by, revision; created
     /// when it has none) the way Word does on every save. `file.save` calls it, and so does any
     /// front end that writes the bytes itself (the web build's download, #262).
+    /// Run the normal Save As command using a one-shot selected output capture.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save_confirmed(&mut self, output: crate::CapturedOutput) -> Result<Value, CmdError> {
+        if self.confirmed_output.is_some() { return Err(CmdError::Failed("A confirmed save is already running".into())); }
+        let path = output.path().to_string_lossy().to_string();
+        self.confirmed_output = Some((self.document_id(), self.rev(), output));
+        let result = self.run("file.save", &serde_json::json!({"path": path}));
+        self.confirmed_output = None;
+        result
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_confirmed_output(&mut self, path: &std::path::Path) -> Result<Option<crate::CapturedOutput>, CmdError> {
+        let Some((document, revision, output)) = self.confirmed_output.take() else { return Ok(None) };
+        if document != self.document_id() || revision != self.rev() || output.path() != path {
+            return Err(CmdError::Failed("The confirmed save request changed".into()));
+        }
+        Ok(Some(output))
+    }
+
     pub fn stamp_save(&mut self) {
         let core = &mut self.doc.core;
         core.modified = crate::cmd::now_iso();
@@ -569,6 +592,8 @@ impl Session {
             autocorrect_on: _,
             autocorrect_user: _,
             versions: _,
+            #[cfg(not(target_arch = "wasm32"))]
+            confirmed_output: _,
             building_blocks: _,
             autosave: _,
             bib_style: _,

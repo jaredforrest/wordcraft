@@ -38,6 +38,8 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"path"?: string, "password"?: string (encrypt this and later saves with it, as file.encrypt does)}"#)
             .pure(),
         CommandSpec::new("file.saveAs", "Save As", "File", save_as).key("F12").params(r#"{"path": string, "password"?: string}"#).pure(),
+        CommandSpec::new("file.exportCopy", "Export a Copy", "File › Export", export_copy)
+            .params(r#"{"path": string}"#).pure(),
         // Pure: the password must not land in Repeat or a recorded macro, and it isn't an edit
         // to undo; it marks the document as changed itself.
         CommandSpec::new("file.encrypt", "Encrypt with Password", "File › Info › Protect Document", encrypt)
@@ -166,6 +168,10 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
             return Ok(json!({"saved": false}));
         }
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let confirmed = s.take_confirmed_output(&path)?;
+    let previous_core = s.doc.core.clone();
+    let previous_password = s.password.clone();
     if let Some(pw) = v.get("password").filter(|pw| !pw.is_null()) {
         let Some(pw) = pw.as_str().filter(|pw| !pw.is_empty()) else {
             return Err(CmdError::Params("`password` must be a non-empty string (file.encrypt removes a password)".into()));
@@ -178,7 +184,17 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     }
     s.stamp_save();
     let password = s.password.as_ref().map(crate::io::Password::as_str);
-    crate::io::save_path_with(&path, &s.doc, password).map_err(CmdError::Failed)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let publication = match confirmed {
+        Some(output) => crate::io::save_bytes_with(&path.to_string_lossy(), &s.doc, password).and_then(|bytes| crate::write_captured(&output, &bytes)),
+        None => crate::io::save_path_with(&path, &s.doc, password),
+    };
+    #[cfg(target_arch = "wasm32")]
+    let publication = crate::io::save_path_with(&path, &s.doc, password);
+    if let Err(error) = publication {
+        s.doc.core = previous_core; s.password = previous_password;
+        return Err(CmdError::Failed(error));
+    }
     let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     if ["docx", "docm", "dotx", "dotm", "odt", "rtf", "json"].contains(&ext.as_str()) {
@@ -196,6 +212,13 @@ fn save_as(s: &mut Session, v: &Value) -> CmdResult {
     save(s, v)
 }
 
+fn export_copy(s: &mut Session, v: &Value) -> CmdResult {
+    let path = std::path::Path::new(p::req_str(v, "path")?);
+    let password = s.password.as_ref().map(crate::io::Password::as_str);
+    crate::io::save_path_with(path, &s.doc, password).map_err(CmdError::Failed)?;
+    Ok(json!({"exported": true, "path": path.to_string_lossy()}))
+}
+
 fn export_png(s: &mut Session, v: &Value) -> CmdResult {
     let path = p::req_str(v, "path")?;
     let page = p::u64(v, "page").unwrap_or(1).max(1) as usize - 1;
@@ -205,7 +228,7 @@ fn export_png(s: &mut Session, v: &Value) -> CmdResult {
     let img = wordcraft_render::render_page(&s.doc, pg, scale, &Default::default());
     let png = img.to_png();
     #[cfg(not(target_arch = "wasm32"))]
-    std::fs::write(path, &png).map_err(|e| CmdError::Failed(format!("{path}: {e}")))?;
+    crate::lumen_atomic_output::write(std::path::Path::new(path), &png).map_err(CmdError::Failed)?;
     Ok(json!({"path": path, "width": img.width, "height": img.height, "bytes": png.len()}))
 }
 
@@ -356,4 +379,61 @@ fn layout_summary(s: &mut Session, _: &Value) -> CmdResult {
         .collect();
     let caret = l.caret_on(&s.sel.focus, s.page_hint).map(|c| json!({"page": c.page, "x": c.x, "y": c.top, "h": c.height}));
     Ok(json!({"pages": pages, "caret": caret, "ms": l.ms}))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod copy_confirmation_contract {
+    use super::*;
+    use std::sync::atomic::{AtomicU64,Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Fixture(std::path::PathBuf);
+    impl Fixture {
+        fn new() -> Self { let path=std::env::temp_dir().join(format!("lumen-copy-contract-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));std::fs::create_dir(&path).unwrap();Self(path) }
+        fn path(&self,name:&str)->std::path::PathBuf{self.0.join(name)}
+    }
+    impl Drop for Fixture { fn drop(&mut self){std::fs::remove_dir_all(&self.0).unwrap();} }
+    fn facts(s:&Session)->Value { json!({"document":&s.doc,"selection":&s.sel,"path":&s.path,"dirty":s.dirty,"identity":s.document_id(),"revision":s.rev()}) }
+    fn edited(root:&Fixture)->(Session,std::path::PathBuf) {
+        let mut s=Session::new(wordcraft_doc::Document::from_text("Original complete document"));let source=root.path("original.docx");
+        s.run("file.save",&json!({"path":source})).unwrap();s.run("caret.docEnd",&json!({})).unwrap();s.run("text.insert",&json!({"text":" Newer unsaved copy marker"})).unwrap();(s,source)
+    }
+    #[test]
+    fn copy_confirmation_export_does_not_stamp_retarget_or_clear_the_working_document() {
+        let root=Fixture::new();let(mut s,source)=edited(&root);let before=facts(&s);let original=std::fs::read(&source).unwrap();
+        for ext in ["docx","odt","txt"] {
+            let path=root.path(&format!("copy.{ext}"));let result=s.run("file.exportCopy",&json!({"path":path})).unwrap();assert_eq!(result["exported"],true);assert_eq!(facts(&s),before);assert_eq!(std::fs::read(&source).unwrap(),original);
+            let copy=crate::io::open_path(&path).unwrap();assert!(copy.plain_text(wordcraft_doc::StoryRef::Body).contains("Newer unsaved copy marker"));
+        }
+    }
+    #[test]
+    fn copy_confirmation_export_failure_preserves_every_document_fact() {
+        let root=Fixture::new();let(mut s,source)=edited(&root);let before=facts(&s);let original=std::fs::read(&source).unwrap();let path=root.path("blocked.docx");std::fs::create_dir(&path).unwrap();
+        assert!(s.run("file.exportCopy",&json!({"path":path})).is_err());assert_eq!(facts(&s),before);assert_eq!(std::fs::read(source).unwrap(),original);assert!(path.is_dir());
+    }
+    #[test]
+    fn copy_confirmation_failed_save_restores_save_stamps_and_encryption_state() {
+        let root=Fixture::new();let(mut s,source)=edited(&root);let before=facts(&s);let password=s.password.clone();let original=std::fs::read(&source).unwrap();
+        assert!(s.run("file.save",&json!({"path":root.path("missing/output.docx"),"password":"Synthetic fixture password only"})).is_err());assert_eq!(facts(&s),before);assert_eq!(s.password,password);assert_eq!(std::fs::read(source).unwrap(),original);
+    }
+    #[test]
+    fn copy_confirmation_valid_confirmed_save_uses_normal_command_and_saved_state() {
+        let root=Fixture::new();let(mut s,source)=edited(&root);let original=std::fs::read(&source).unwrap();let target=root.path("converted.odt");let output=crate::capture_output(&target).unwrap();let revision=s.doc.core.revision;
+        let result=s.save_confirmed(output).unwrap();assert_eq!(result["saved"],true);assert_eq!(s.path.as_deref(),Some(target.as_path()));assert!(!s.dirty);assert_eq!(s.doc.core.revision,revision+1);assert_eq!(std::fs::read(source).unwrap(),original);
+        assert!(crate::io::open_path(&target).unwrap().plain_text(wordcraft_doc::StoryRef::Body).contains("Newer unsaved copy marker"));
+    }
+    #[test]
+    fn copy_confirmation_changed_target_refuses_and_restores_document_metadata() {
+        let root=Fixture::new();let(mut s,source)=edited(&root);let target=root.path("converted.odt");std::fs::write(&target,b"Old selected output").unwrap();let output=crate::capture_output(&target).unwrap();std::fs::write(&target,b"Newer destination contents").unwrap();let before=facts(&s);let original=std::fs::read(&source).unwrap();
+        assert!(s.save_confirmed(output).is_err());assert_eq!(facts(&s),before);assert_eq!(std::fs::read(target).unwrap(),b"Newer destination contents");assert_eq!(std::fs::read(source).unwrap(),original);
+    }
+
+    #[test]
+    fn copy_confirmation_page_image_replaces_alias_without_truncating_original() {
+        use std::os::unix::fs::symlink;
+        let root=Fixture::new();let(mut s,source)=edited(&root);let before=facts(&s);let original=std::fs::read(&source).unwrap();
+        for link in [false,true] {
+            let target=root.path(if link {"symlink.png"}else{"hardlink.png"});if link {symlink(&source,&target).unwrap();}else{std::fs::hard_link(&source,&target).unwrap();}
+            s.run("file.exportPng",&json!({"path":target,"scale":0.1})).unwrap();assert!(std::fs::read(&target).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));assert_eq!(std::fs::read(&source).unwrap(),original);assert_eq!(facts(&s),before);assert!(!std::fs::symlink_metadata(target).unwrap().file_type().is_symlink());
+        }
+    }
 }
